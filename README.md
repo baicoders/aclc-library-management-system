@@ -1,0 +1,112 @@
+# ACLC Library System
+
+A library web app for books, copies, members, borrowing and reports. Plain Express + Postgres backend, plain JS frontend (no build step).
+
+Pick one way to run it:
+
+| Option | Database | Best for |
+|---|---|---|
+| [Docker](#option-a-docker) | Postgres in a container | Running on a school PC or server, offline use |
+| [Vercel + Supabase](#option-b-vercel--supabase) | Supabase (hosted) | Free hosting on the internet |
+| [Local Node](#option-c-local-node) | Any Postgres | Development |
+
+The first start (Docker) or `npm run setup` creates the librarian account **`admin`** with a **random password that is printed once**. Log in and change it under **My Account**. To choose it yourself, set `ADMIN_PASSWORD` before the first setup.
+The in-app **Help & Guide** (`/#/guide`, no login needed) explains every feature.
+
+---
+
+## Option A: Docker
+
+Needs [Docker Desktop](https://www.docker.com/products/docker-desktop/) (or Docker Engine with Compose).
+
+```
+docker compose up -d --build
+```
+
+Get the admin password from the logs, then open http://localhost:3000:
+
+```
+docker compose logs app | grep password
+```
+
+Useful commands:
+
+```
+docker compose logs -f app      # view logs
+docker compose down             # stop (data is kept)
+docker compose down -v          # stop AND delete all library data
+docker compose up -d --build    # update after pulling new code
+```
+
+Optional settings: create a `.env` file next to `docker-compose.yml`:
+
+```
+POSTGRES_PASSWORD=choose-a-strong-password   # set before the first start; changing it later needs `down -v`
+APP_PORT=8080                                # serve on another port
+GOOGLE_BOOKS_API_KEY=                        # recommended, makes ISBN auto-fill reliable
+```
+
+**Backup / restore** (the data lives in the `pgdata` Docker volume):
+
+```
+docker compose exec db pg_dump -U postgres aclc > backup.sql
+docker compose exec -T db psql -U postgres aclc < backup.sql
+```
+
+**Use Supabase instead of the bundled Postgres:** run only the app image and pass your Supabase URL:
+
+```
+docker build -t aclc-library .
+docker run -d -p 3000:3000 -e DATABASE_URL="postgresql://...pooler.supabase.com:6543/postgres" aclc-library
+```
+
+---
+
+## Option B: Vercel + Supabase
+
+1. **Supabase:** create a project (region: Singapore). Go to **Connect → Transaction pooler** and copy the URI (port 6543). Replace `[YOUR-PASSWORD]` with your database password.
+2. **Create the tables** from your computer (needs Node 22.9+):
+   ```
+   cp .env.example .env      # paste the URI into DATABASE_URL
+   npm install
+   npm run setup             # creates tables + admin, prints its password
+   ```
+3. **Vercel:** push the repo to GitHub, then import it at [vercel.com/new](https://vercel.com/new).
+   - Framework preset: **Other** (no build command needed; `vercel.json` handles it).
+   - Environment variables: `DATABASE_URL` (same URI) and optionally `GOOGLE_BOOKS_API_KEY`.
+   - After the first deploy: **Settings → Functions → Region → Singapore (sin1)** so the API sits next to the database, then redeploy.
+4. Open the Vercel URL and log in.
+
+---
+
+## Option C: Local Node
+
+Needs Node 22.9+ and a Postgres database (local, Docker, or Supabase).
+
+```
+cp .env.example .env         # set DATABASE_URL, e.g. postgresql://postgres:postgres@localhost:5432/aclc
+npm install
+npm run setup
+npm start                    # http://localhost:3000
+```
+
+Quick local database: `docker compose up -d db` starts only the bundled Postgres; add `ports: ["5432:5432"]` under `db` in `docker-compose.yml` to reach it from your machine.
+
+---
+
+## Environment variables
+
+| Name | Required | Description |
+|---|---|---|
+| `DATABASE_URL` | yes | Postgres connection string. Add `?sslmode=disable` for a Postgres without SSL (non-localhost). |
+| `GOOGLE_BOOKS_API_KEY` | no | Free key: Google Cloud Console → enable **Books API** → Credentials → API key. Without it, ISBN lookup often hits Google's shared quota and falls back to Open Library. |
+| `ADMIN_PASSWORD` | no | Password for the first `admin` account. Only used when no users exist yet. Default: random, printed once. |
+| `PORT` | no | Port for `npm start` / Docker (default 3000). |
+
+## Development
+
+- `npm test`: API tests against an in-process Postgres (PGlite). No database needed.
+- `server.js`: the Express API. On Vercel it runs as `api/index.js`; locally and in Docker it also serves `public/`.
+- `public/`: the frontend.
+- `supabase/schema.sql`: the schema, safe to re-run. It enables RLS so Supabase's public REST API can't read these tables.
+- `Dockerfile` / `docker-compose.yml`: the container setup. The container runs `scripts/setup.js` on every start (idempotent) before the server.
