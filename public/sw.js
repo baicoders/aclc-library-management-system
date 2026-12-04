@@ -1,7 +1,8 @@
 // Makes the app installable and lets the shell open offline. Library data (/api) is never cached:
 // loans and stock must always be live, so offline pages show the "Can't reach the server" state.
-const CACHE = 'aclc-v1';
-const SHELL = ['/', '/index.html', '/app.js', '/style.css', '/manifest.webmanifest', '/icon.svg', '/icon-192.png'];
+const CACHE = 'aclc-v2';
+// Next's JS/CSS have hashed names, so they are cached as they load (below) rather than listed here.
+const SHELL = ['/', '/books', '/manifest.webmanifest', '/icon.svg', '/icon-192.png'];
 
 self.addEventListener('install', (e) => {
   e.waitUntil(caches.open(CACHE).then((c) => c.addAll(SHELL)).then(() => self.skipWaiting()));

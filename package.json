@@ -3,9 +3,12 @@
   "version": "1.0.0",
   "description": "",
   "scripts": {
-    "test": "node test.js",
-    "start": "node --env-file-if-exists=.env server.js",
-    "setup": "node --env-file-if-exists=.env scripts/setup.js"
+    "test": "tsx test.ts",
+    "start": "next start",
+    "setup": "tsx --env-file-if-exists=.env scripts/setup.ts",
+    "dev": "next dev",
+    "build": "next build",
+    "typecheck": "tsc --noEmit"
   },
   "keywords": [],
   "author": "",
@@ -13,10 +16,24 @@
   "type": "module",
   "dependencies": {
     "express": "^4.22.3",
-    "pg": "^8.23.1"
+    "html5-qrcode": "^2.3.8",
+    "next": "^16.5.0",
+    "pg": "^8.23.1",
+    "qrcode": "^1.5.4",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "xlsx": "https://cdn.sheetjs.com/xlsx-0.20.3/xlsx-0.20.3.tgz"
   },
   "devDependencies": {
-    "@electric-sql/pglite": "^0.6.1"
+    "@electric-sql/pglite": "^0.6.1",
+    "@types/express": "^4.17.25",
+    "@types/node": "^26.6.11",
+    "@types/pg": "^8.23.1",
+    "@types/qrcode": "^1.5.6",
+    "@types/react": "^19.3.3",
+    "@types/react-dom": "^19.3.0",
+    "tsx": "^4.23.15",
+    "typescript": "^5.9.3"
   },
   "engines": {
     "node": ">=22.9"

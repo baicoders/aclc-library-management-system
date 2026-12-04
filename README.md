@@ -1,6 +1,6 @@
 # ACLC Library System
 
-A library web app for books, copies, members, borrowing and reports. Plain Express + Postgres backend, plain JS frontend (no build step).
+A library web app for books, copies, members, borrowing and reports, built with **Next.js + TypeScript** on **PostgreSQL**. It can be installed as an app (PWA) from the browser when served over HTTPS.
 
 Pick one way to run it:
 
@@ -11,7 +11,7 @@ Pick one way to run it:
 | [Local Node](#option-c-local-node) | Any Postgres | Development |
 
 The first start (Docker) or `npm run setup` creates the librarian account **`admin`** with a **random password that is printed once**. Log in and change it under **My Account**. To choose it yourself, set `ADMIN_PASSWORD` before the first setup.
-The in-app **Help & Guide** (`/#/guide`, no login needed) explains every feature.
+The in-app **Help & Guide** (`/guide`, no login needed) explains every feature.
 
 ---
 
@@ -72,9 +72,9 @@ docker run -d -p 3000:3000 -e DATABASE_URL="postgresql://...pooler.supabase.com:
    npm run setup             # creates tables + admin, prints its password
    ```
 3. **Vercel:** push the repo to GitHub, then import it at [vercel.com/new](https://vercel.com/new).
-   - Framework preset: **Other** (no build command needed; `vercel.json` handles it).
+   - Framework preset: **Next.js** (detected automatically).
    - Environment variables: `DATABASE_URL` (same URI) and optionally `GOOGLE_BOOKS_API_KEY`.
-   - After the first deploy: **Settings → Functions → Region → Singapore (sin1)** so the API sits next to the database, then redeploy.
+   - The function region is already set to Singapore (`sin1`) in `vercel.json`, next to the database.
 4. Open the Vercel URL and log in.
 
 ---
@@ -87,7 +87,7 @@ Needs Node 22.9+ and a Postgres database (local, Docker, or Supabase).
 cp .env.example .env         # set DATABASE_URL, e.g. postgresql://postgres:postgres@localhost:5432/aclc
 npm install
 npm run setup
-npm start                    # http://localhost:3000
+npm run dev                  # http://localhost:3000 (or: npm run build && npm start)
 ```
 
 Quick local database: `docker compose up -d db` starts only the bundled Postgres; add `ports: ["5432:5432"]` under `db` in `docker-compose.yml` to reach it from your machine.
@@ -103,10 +103,14 @@ Quick local database: `docker compose up -d db` starts only the bundled Postgres
 | `ADMIN_PASSWORD` | no | Password for the first `admin` account. Only used when no users exist yet. Default: random, printed once. |
 | `PORT` | no | Port for `npm start` / Docker (default 3000). |
 
+Next.js reads `.env` automatically for `npm run dev` and `npm start`.
+
 ## Development
 
+- `npm run dev`: dev server with hot reload. `npm run typecheck`: TypeScript check.
 - `npm test`: API tests against an in-process Postgres (PGlite). No database needed.
-- `server.js`: the Express API. On Vercel it runs as `api/index.js`; locally and in Docker it also serves `public/`.
-- `public/`: the frontend.
+- `server/app.ts`: the Express API, served by Next under `/api` through `pages/api/[[...path]].ts`.
+- `app/`: the pages (Next.js App Router). `components/`: shared UI (tables, toasts, dialogs, scanner, forms). `lib/util.ts`: API client and helpers.
+- `public/`: icons, PWA manifest and service worker.
 - `supabase/schema.sql`: the schema, safe to re-run. It enables RLS so Supabase's public REST API can't read these tables.
-- `Dockerfile` / `docker-compose.yml`: the container setup. The container runs `scripts/setup.js` on every start (idempotent) before the server.
+- `Dockerfile` / `docker-compose.yml`: the container setup. The container runs `scripts/setup.ts` on every start (idempotent) before the app.

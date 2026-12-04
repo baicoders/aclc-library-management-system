@@ -1,11 +1,14 @@
-import express from 'express';
+import express, { type Request, type Response, type NextFunction } from 'express';
 import pg from 'pg';
 import crypto from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { fileURLToPath } from 'node:url';
+import path from 'node:path';
 
-const here = (p) => fileURLToPath(new URL(p, import.meta.url));
+type Row = Record<string, any>; // DB rows: shapes are defined by the SQL in each query
+type User = { id: number; username: string; role: 'librarian' | 'member'; member_id: number | null };
+type HttpError = Error & { status?: number; code?: string; type?: string; expose?: boolean };
+declare global { namespace Express { interface Request { user: User | null; token?: string } } }
 
 // ---------- database ----------
 // Keep timestamps/dates as the strings Postgres sends (already Manila local time); counts as numbers.
@@ -13,9 +16,10 @@ pg.types.setTypeParser(1114, (s) => s);
 pg.types.setTypeParser(1082, (s) => s);
 pg.types.setTypeParser(20, Number);
 
-let pool;
-export const useDb = (p) => { pool = p; };
-const db = () => {
+// Anything with pg's query/connect shape: a pg.Pool in production, a PGlite adapter in tests.
+let pool: pg.Pool | undefined;
+export const useDb = (p: unknown) => { pool = p as pg.Pool; };
+const db = (): pg.Pool => {
   if (pool) return pool;
   const url = process.env.DATABASE_URL;
   if (!url) throw Object.assign(new Error('DATABASE_URL is not set'), { status: 500, expose: true });
@@ -23,16 +27,17 @@ const db = () => {
   return (pool = new pg.Pool({ connectionString: url, ssl: /localhost|127\.0\.0\.1/.test(url) ? false : { rejectUnauthorized: false }, max: 5 }));
 };
 
-const txClient = new AsyncLocalStorage();
-const nil = (x) => (x === undefined || x === '' ? null : x);
-const query = (sql, p) => {
+const txClient = new AsyncLocalStorage<pg.PoolClient>();
+const nil = (x: unknown) => (x === undefined || x === '' ? null : x);
+const query = (sql: string, p: unknown[]) => {
   let i = 0;
   return (txClient.getStore() || db()).query(sql.replace(/\?/g, () => '$' + ++i), p.map(nil));
 };
-const all = async (sql, ...p) => (await query(sql, p)).rows;
-const get = async (sql, ...p) => (await query(sql, p)).rows[0];
-const run = (sql, ...p) => query(sql, p);
-const tx = async (fn) => {
+const all = async (sql: string, ...p: unknown[]): Promise<Row[]> => (await query(sql, p)).rows;
+const get = async (sql: string, ...p: unknown[]): Promise<Row | undefined> => (await query(sql, p)).rows[0];
+const one = async (sql: string, ...p: unknown[]): Promise<Row> => (await query(sql, p)).rows[0]; // counts, INSERT … RETURNING: always one row
+const run = (sql: string, ...p: unknown[]) => query(sql, p);
+const tx = async <T>(fn: () => Promise<T>): Promise<T> => {
   const c = await db().connect();
   try {
     await c.query('BEGIN');
@@ -47,12 +52,12 @@ const tx = async (fn) => {
   }
 };
 
-const list = (x) => (Array.isArray(x) ? x : String(x ?? '').split(/[;|]/)).map((s) => String(s).trim()).filter(Boolean);
-export const normIsbn = (s) => (s ? String(s).toUpperCase().replace(/[^0-9X]/g, '') || null : null);
-const fail = (status, msg) => Object.assign(new Error(msg), { status });
+const list = (x: unknown): string[] => (Array.isArray(x) ? x : String(x ?? '').split(/[;|]/)).map((s) => String(s).trim()).filter(Boolean);
+export const normIsbn = (s: unknown): string | null => (s ? String(s).toUpperCase().replace(/[^0-9X]/g, '') || null : null);
+const fail = (status: number, msg: string): HttpError => Object.assign(new Error(msg), { status });
 
-const hash = (pw, salt = crypto.randomBytes(16).toString('hex')) => `${salt}:${crypto.scryptSync(pw, salt, 32).toString('hex')}`;
-const verify = (pw, stored) => {
+const hash = (pw: string, salt = crypto.randomBytes(16).toString('hex')) => `${salt}:${crypto.scryptSync(pw, salt, 32).toString('hex')}`;
+const verify = (pw: string, stored: string) => {
   const [salt, h] = stored.split(':');
   return crypto.timingSafeEqual(Buffer.from(h, 'hex'), crypto.scryptSync(pw, salt, 32));
 };
@@ -60,18 +65,19 @@ const verify = (pw, stored) => {
 // Creates tables and the first librarian account; returns its password when created, else null.
 // A fixed default password would let anyone log in to a fresh public deploy.
 export async function setup() {
-  await db().query(await readFile(here('supabase/schema.sql'), 'utf8'));
+  await db().query(await readFile(path.join(process.cwd(), 'supabase/schema.sql'), 'utf8'));
   if (await get('SELECT 1 FROM users LIMIT 1')) return null;
   const pw = process.env.ADMIN_PASSWORD || crypto.randomBytes(9).toString('base64url');
   await run("INSERT INTO users(username, pass, role) VALUES('admin', ?, 'librarian')", hash(pw));
   return pw;
 }
 
-const log = (type, description, ids, user) =>
+const log = (type: string, description: string, ids: { member_id?: number; book_id?: number; copy_id?: number }, user?: User | null) =>
   run('INSERT INTO transactions(type, description, member_id, book_id, copy_id, user_id) VALUES(?,?,?,?,?,?)',
     type, description, ids.member_id, ids.book_id, ids.copy_id, user?.id);
 
-const page = (q) => {
+type Query = Record<string, any>; // req.query values: strings from the URL
+const page = (q: Query) => {
   const size = Math.min(Math.max(+q.size || 20, 1), 5000);
   const p = Math.max(+q.page || 1, 1);
   return { size, p, limit: ` LIMIT ${size} OFFSET ${(p - 1) * size}` };
@@ -85,9 +91,9 @@ const BOOK_COLS = `b.*,
   (SELECT count(*) FROM copies WHERE book_id=b.id AND status<>'archived') AS total_copies,
   (SELECT count(*) FROM copies WHERE book_id=b.id AND status='available') AS available`;
 
-function bookWhere(q) {
-  const w = [q.archived === '1' ? 'b.archived' : 'NOT b.archived'], p = [];
-  const like = (v) => `%${v}%`;
+function bookWhere(q: Query) {
+  const w = [q.archived === '1' ? 'b.archived' : 'NOT b.archived'], p: unknown[] = [];
+  const like = (v: unknown) => `%${v}%`;
   if (q.q) {
     w.push(`(b.title ILIKE ? OR b.isbn ILIKE ? OR b.publisher ILIKE ? OR b.description ILIKE ?
       OR EXISTS(SELECT 1 FROM book_authors a WHERE a.book_id=b.id AND a.name ILIKE ?)
@@ -108,24 +114,24 @@ function bookWhere(q) {
 }
 
 // Grows or shrinks the active copy count; only available copies can be retired.
-async function setCopies(bookId, n) {
+async function setCopies(bookId: number, n: unknown) {
   if (n == null || n === '') return;
-  n = +n;
-  if (!Number.isInteger(n) || n < 0 || n > 1000) throw fail(400, 'No. of copies must be a whole number from 0 to 1000');
-  const active = (await get("SELECT count(*) AS c FROM copies WHERE book_id=? AND status<>'archived'", bookId)).c;
-  if (n > active) {
-    let seq = (await get('SELECT count(*) AS c FROM copies WHERE book_id=?', bookId)).c;
-    for (let i = active; i < n; i++) await run('INSERT INTO copies(book_id, code) VALUES(?, ?)', bookId, `B${String(bookId).padStart(5, '0')}-${++seq}`);
-  } else if (n < active) {
-    const spare = await all("SELECT id FROM copies WHERE book_id=? AND status='available' ORDER BY id DESC LIMIT ?", bookId, active - n);
-    if (spare.length < active - n) throw fail(400, `Cannot reduce to ${n} copies: too many are borrowed`);
+  const c = Number(n);
+  if (!Number.isInteger(c) || c < 0 || c > 1000) throw fail(400, 'No. of copies must be a whole number from 0 to 1000');
+  const active = (await one("SELECT count(*) AS c FROM copies WHERE book_id=? AND status<>'archived'", bookId)).c;
+  if (c > active) {
+    let seq = (await one('SELECT count(*) AS c FROM copies WHERE book_id=?', bookId)).c;
+    for (let i = active; i < c; i++) await run('INSERT INTO copies(book_id, code) VALUES(?, ?)', bookId, `B${String(bookId).padStart(5, '0')}-${++seq}`);
+  } else if (c < active) {
+    const spare = await all("SELECT id FROM copies WHERE book_id=? AND status='available' ORDER BY id DESC LIMIT ?", bookId, active - c);
+    if (spare.length < active - c) throw fail(400, `Cannot reduce to ${c} copies: too many are borrowed`);
     await run("UPDATE copies SET status='archived' WHERE id = ANY(?::int[])", spare.map((c) => c.id));
   }
 }
 
 const FIELDS = ['isbn', 'title', 'year', 'edition', 'publisher', 'description', 'category', 'cover'];
 
-async function saveBook(data, id, user) {
+async function saveBook(data: Row, id: number | null | undefined, user: User | null): Promise<number> {
   const d = { ...data };
   if ('isbn' in d) d.isbn = normIsbn(d.isbn); // only touch ISBN when provided, so partial updates keep it
   if (d.year != null && d.year !== '') d.year = parseInt(d.year) || null;
@@ -133,8 +139,8 @@ async function saveBook(data, id, user) {
   if (!id) {
     if (!d.title) throw fail(400, 'Title is required');
     if (d.isbn && (await get('SELECT 1 FROM books WHERE isbn=?', d.isbn))) throw fail(409, `ISBN ${d.isbn} already exists`);
-    id = (await get(`INSERT INTO books(${FIELDS}) VALUES(${FIELDS.map(() => '?')}) RETURNING id`, ...FIELDS.map((f) => d[f]))).id;
-    await log('Add Book', `Added "${d.title}"`, { book_id: id }, user);
+    id = (await one(`INSERT INTO books(${FIELDS}) VALUES(${FIELDS.map(() => '?')}) RETURNING id`, ...FIELDS.map((f) => d[f]))).id;
+    await log('Add Book', `Added "${d.title}"`, { book_id: id! }, user);
   } else {
     const cur = await get('SELECT title FROM books WHERE id=?', id);
     if (!cur) throw fail(404, 'Book not found');
@@ -150,8 +156,8 @@ async function saveBook(data, id, user) {
     await run('DELETE FROM book_tags WHERE book_id=?', id);
     for (const t of new Set(list(d.tags).map((t) => t.toLowerCase()))) await run('INSERT INTO book_tags VALUES(?,?)', id, t);
   }
-  await setCopies(id, d.copies);
-  return id;
+  await setCopies(id!, d.copies);
+  return id!;
 }
 
 // ---------- members ----------
@@ -159,7 +165,7 @@ const MEMBER_COLS = `m.*,
   (SELECT count(*) FROM loans WHERE member_id=m.id) AS total_borrowed,
   (SELECT count(*) FROM loans WHERE member_id=m.id AND returned_at IS NULL) AS not_returned`;
 
-async function memberProfile(id) {
+async function memberProfile(id: number) {
   const m = await get(`SELECT ${MEMBER_COLS} FROM members m WHERE id=?`, id);
   if (!m) throw fail(404, 'Member not found');
   [m.loans, m.most_read, m.preferred_tags] = await Promise.all([
@@ -173,10 +179,10 @@ async function memberProfile(id) {
   return m;
 }
 
-const memberName = (m) => [m.first_name, m.middle_name, m.last_name].filter(Boolean).join(' ');
-const intId = (v) => {
+const memberName = (m: Row) => [m.first_name, m.middle_name, m.last_name].filter(Boolean).join(' ');
+const intId = (v: unknown) => {
   if (!/^\d+$/.test(String(v))) throw fail(400, 'Invalid id');
-  return +v;
+  return Number(v);
 };
 
 // ---------- app ----------
@@ -188,20 +194,19 @@ app.use((_req, res, next) => {
   next();
 });
 app.use(express.json({ limit: '4mb' })); // Vercel caps request bodies at 4.5 MB
-app.use(express.static(here('public'))); // local dev only; Vercel serves public/ from its CDN
 
-const h = (fn) => async (req, res, next) => {
+const h = (fn: (req: Request, res: Response) => unknown) => async (req: Request, res: Response, next: NextFunction) => {
   try { res.json((await fn(req, res)) ?? { ok: true }); } catch (e) { next(e); }
 };
 app.use('/api', async (req, _res, next) => {
   try {
     req.token = /(?:^|;\s*)sid=([^;]+)/.exec(req.headers.cookie || '')?.[1];
     req.user = req.token ? await get(`SELECT u.id, u.username, u.role, u.member_id FROM sessions s JOIN users u ON u.id=s.user_id
-      WHERE s.token=? AND s.created_at > now() - interval '30 days'`, req.token) ?? null : null;
+      WHERE s.token=? AND s.created_at > now() - interval '30 days'`, req.token) as User | undefined ?? null : null;
     next();
   } catch (e) { next(e); }
 });
-const need = (...roles) => (req, _res, next) => next(req.user && roles.includes(req.user.role) ? undefined : fail(req.user ? 403 : 401, req.user ? 'You do not have access to this' : 'Please log in first'));
+const need = (...roles: User['role'][]) => (req: Request, _res: Response, next: NextFunction) => next(req.user && roles.includes(req.user!.role) ? undefined : fail(req.user ? 403 : 401, req.user ? 'You do not have access to this' : 'Please log in first'));
 const LIB = need('librarian');
 
 // auth
@@ -209,7 +214,7 @@ const LIB = need('librarian');
 const failures = new Map();
 const DUMMY = hash('x'); // verify against this when the user doesn't exist, so timing doesn't reveal usernames
 // Secure only over HTTPS, so Docker on a LAN over plain http:// can still log in.
-const cookie = (req, v, age) => `sid=${v}; HttpOnly;${req.secure ? ' Secure;' : ''} SameSite=Lax; Path=/; Max-Age=${age}`;
+const cookie = (req: Request, v: string, age: number) => `sid=${v}; HttpOnly;${req.secure ? ' Secure;' : ''} SameSite=Lax; Path=/; Max-Age=${age}`;
 app.post('/api/login', h(async (req, res) => {
   const ip = req.ip, f = failures.get(ip);
   if (f && f.n >= 10 && Date.now() - f.t < 15 * 60e3) throw fail(429, 'Too many failed logins. Try again in 15 minutes.');
@@ -236,10 +241,10 @@ app.get('/api/me', h((req) => ({ user: req.user })));
 app.get('/api/books', h(async (req) => {
   if (req.user?.role !== 'librarian') delete req.query.archived;
   const { where, p } = bookWhere(req.query), { size, p: pg, limit } = page(req.query);
-  const sort = { title: 'b.title', year: 'b.year DESC NULLS LAST, b.title', newest: 'b.id DESC' }[req.query.sort] || 'b.title';
+  const sort = ({ title: 'b.title', year: 'b.year DESC NULLS LAST, b.title', newest: 'b.id DESC' } as Record<string, string>)[String(req.query.sort)] || 'b.title';
   const [rows, total] = await Promise.all([
     all(`SELECT ${BOOK_COLS} FROM books b${where} ORDER BY ${sort}${limit}`, ...p),
-    get(`SELECT count(*) AS c FROM books b${where}`, ...p),
+    one(`SELECT count(*) AS c FROM books b${where}`, ...p),
   ]);
   return { rows, total: total.c, page: pg, size };
 }));
@@ -284,7 +289,7 @@ app.post('/api/books/:id/restore', LIB, h((req) => tx(async () => {
 app.post('/api/books/batch', LIB, h(async (req) => {
   const rows = req.body.rows;
   if (!Array.isArray(rows) || !rows.length) throw fail(400, 'No rows to import');
-  const out = { added: 0, updated: 0, errors: [] };
+  const out = { added: 0, updated: 0, errors: [] as string[] };
   const offset = +req.body.offset || 0; // the client sends large files in chunks
   for (const [j, row] of rows.entries()) {
     const i = j + offset;
@@ -294,11 +299,11 @@ app.post('/api/books/batch', LIB, h(async (req) => {
     if (d.authors == null && d.author != null) d.authors = d.author;
     try {
       await tx(async () => {
-        const existing = d.isbn && (await get('SELECT id FROM books WHERE isbn=?', normIsbn(d.isbn)));
-        await saveBook(d, existing?.id, req.user);
+        const existing = d.isbn ? await get('SELECT id FROM books WHERE isbn=?', normIsbn(d.isbn)) : undefined;
+        await saveBook(d, existing ? existing.id : null, req.user);
         out[existing ? 'updated' : 'added']++;
       });
-    } catch (e) { out.errors.push(`Row ${i + 2}: ${e.status ? e.message : 'could not be saved'}`); }
+    } catch (e) { const err = e as HttpError; out.errors.push(`Row ${i + 2}: ${err.status ? err.message : 'could not be saved'}`); }
   }
   return out;
 }));
@@ -307,26 +312,26 @@ app.post('/api/books/batch', LIB, h(async (req) => {
 // Keyless Google Books shares one global quota that is often exhausted, so set GOOGLE_BOOKS_API_KEY.
 app.get('/api/isbn/:isbn', LIB, h(async (req) => {
   const isbn = normIsbn(req.params.isbn);
-  if (![10, 13].includes(isbn?.length)) throw fail(400, 'An ISBN has 10 or 13 digits');
-  const out = {}, sources = [];
-  const put = (o) => { for (const [k, v] of Object.entries(o)) if (out[k] == null && v && (!Array.isArray(v) || v.length)) out[k] = v; };
-  const getJson = (url) => fetch(url, { signal: AbortSignal.timeout(8000) }).then((r) => (r.ok ? r.json() : null)).catch(() => null);
+  if (!isbn || ![10, 13].includes(isbn.length)) throw fail(400, 'An ISBN has 10 or 13 digits');
+  const out: Row = {}, sources: string[] = [];
+  const put = (o: Row) => { for (const [k, v] of Object.entries(o)) if (out[k] == null && v && (!Array.isArray(v) || v.length)) out[k] = v; };
+  const getJson = (url: string): Promise<any> => fetch(url, { signal: AbortSignal.timeout(8000) }).then((r) => (r.ok ? r.json() : null)).catch(() => null);
   const key = process.env.GOOGLE_BOOKS_API_KEY ? `&key=${encodeURIComponent(process.env.GOOGLE_BOOKS_API_KEY)}` : '';
   const [g, ol] = await Promise.all([
     getJson(`https://www.googleapis.com/books/v1/volumes?q=isbn:${isbn}${key}`),
     getJson(`https://openlibrary.org/api/books?bibkeys=ISBN:${isbn}&format=json&jscmd=data`),
   ]);
-  const v = g?.items?.find((i) => i.volumeInfo?.industryIdentifiers?.some((x) => normIsbn(x.identifier) === isbn))?.volumeInfo;
+  const v = g?.items?.find((i: any) => i.volumeInfo?.industryIdentifiers?.some((x: any) => normIsbn(x.identifier) === isbn))?.volumeInfo;
   if (v) {
     sources.push('Google Books');
     put({ title: v.title + (v.subtitle ? ': ' + v.subtitle : ''), authors: v.authors, publisher: v.publisher, year: parseInt(v.publishedDate) || null,
-      description: v.description, tags: v.categories?.map((t) => t.toLowerCase()), cover: v.imageLinks?.thumbnail?.replace('http:', 'https:') });
+      description: v.description, tags: v.categories?.map((t: string) => t.toLowerCase()), cover: v.imageLinks?.thumbnail?.replace('http:', 'https:') });
   }
   const o = ol?.[`ISBN:${isbn}`];
   if (o) {
     sources.push('Open Library');
-    put({ title: o.title, authors: o.authors?.map((a) => a.name), publisher: o.publishers?.[0]?.name, year: parseInt(o.publish_date?.match(/\d{4}/)?.[0]) || null,
-      tags: o.subjects?.slice(0, 8).map((s) => s.name.toLowerCase()), cover: o.cover?.medium });
+    put({ title: o.title, authors: o.authors?.map((a: any) => a.name), publisher: o.publishers?.[0]?.name, year: parseInt(o.publish_date?.match(/\d{4}/)?.[0]) || null,
+      tags: o.subjects?.slice(0, 8).map((s: any) => s.name.toLowerCase()), cover: o.cover?.medium });
   }
   return { ...out, sources };
 }));
@@ -344,7 +349,7 @@ app.get('/api/members', LIB, h(async (req) => {
   const where = ' WHERE ' + w.join(' AND '), { size, p: pg, limit } = page(q);
   const [rows, total] = await Promise.all([
     all(`SELECT ${MEMBER_COLS} FROM members m${where} ORDER BY m.last_name, m.first_name${limit}`, ...p),
-    get(`SELECT count(*) AS c FROM members m${where}`, ...p),
+    one(`SELECT count(*) AS c FROM members m${where}`, ...p),
   ]);
   return { rows, total: total.c, page: pg, size };
 }));
@@ -355,11 +360,11 @@ app.get('/api/members/by-number/:num', LIB, h(async (req) => {
 }));
 app.get('/api/members/:id', need('librarian', 'member'), h((req) => {
   const id = intId(req.params.id);
-  if (req.user.role === 'member' && req.user.member_id !== id) throw fail(403, 'You can only view your own profile');
+  if (req.user!.role === 'member' && req.user!.member_id !== id) throw fail(403, 'You can only view your own profile');
   return memberProfile(id);
 }));
 const MF = ['id_number', 'first_name', 'middle_name', 'last_name', 'type'];
-const cleanMember = (body) => {
+const cleanMember = (body: Row) => {
   const d = Object.fromEntries(MF.map((f) => [f, typeof body[f] === 'string' ? body[f].trim() : body[f]]));
   if (!d.id_number || !d.first_name || !d.last_name) throw fail(400, 'ID number, first name and last name are required');
   if (d.type && !['teacher', 'student', 'outsider'].includes(d.type)) throw fail(400, 'Type must be teacher, student or outsider');
@@ -368,7 +373,7 @@ const cleanMember = (body) => {
 app.post('/api/members', LIB, h((req) => tx(async () => {
   const d = cleanMember(req.body);
   if (await get('SELECT 1 FROM members WHERE id_number=?', d.id_number)) throw fail(409, `ID number ${d.id_number} is already registered`);
-  const { id } = await get(`INSERT INTO members(${MF}) VALUES(?,?,?,?,?) RETURNING id`, ...MF.map((f) => d[f]));
+  const { id } = await one(`INSERT INTO members(${MF}) VALUES(?,?,?,?,?) RETURNING id`, ...MF.map((f) => d[f]));
   await log('Add Member', `Registered ${memberName(d)}`, { member_id: id }, req.user);
   return { id };
 })));
@@ -389,10 +394,10 @@ app.delete('/api/members/:id', LIB, h((req) => tx(async () => {
 // borrow / return — rows are locked so two desks can't lend the same copy at once
 app.post('/api/borrow', need('librarian', 'member'), h((req) => tx(async () => {
   const b = req.body;
-  const member = req.user.role === 'member' ? await get('SELECT * FROM members WHERE id=?', req.user.member_id)
+  const member = req.user!.role === 'member' ? await get('SELECT * FROM members WHERE id=?', req.user!.member_id)
     : await get('SELECT * FROM members WHERE id_number=?', String(b.id_number ?? '').trim());
   if (!member) throw fail(404, b.id_number ? `No member with ID number "${b.id_number}"` : 'Member not found');
-  const firstFree = (where, v) => get(`SELECT c.*, b.title FROM copies c JOIN books b ON b.id=c.book_id
+  const firstFree = (where: string, v: unknown) => get(`SELECT c.*, b.title FROM copies c JOIN books b ON b.id=c.book_id
     WHERE ${where} AND c.status='available' AND NOT b.archived ORDER BY c.id LIMIT 1 FOR UPDATE OF c SKIP LOCKED`, v);
   // A scanned code may be a copy label or a book ISBN (then the first free copy is used).
   const code = String(b.code ?? '').trim();
@@ -403,7 +408,7 @@ app.post('/api/borrow', need('librarian', 'member'), h((req) => tx(async () => {
   if (!copy) throw fail(404, code ? `No available copy matches "${code}"` : 'No copies of this book are available right now');
   if (copy.status !== 'available') throw fail(400, `Copy ${copy.code} is ${copy.status === 'borrowed' ? 'already borrowed' : 'archived'}`);
   await run("UPDATE copies SET status='borrowed' WHERE id=?", copy.id);
-  const loan = await get('INSERT INTO loans(copy_id, member_id) VALUES(?,?) RETURNING id', copy.id, member.id);
+  const loan = await one('INSERT INTO loans(copy_id, member_id) VALUES(?,?) RETURNING id', copy.id, member.id);
   await log('Borrow', `${memberName(member)} borrowed "${copy.title}" (${copy.code})`, { member_id: member.id, book_id: copy.book_id, copy_id: copy.id }, req.user);
   return { loan: loan.id, code: copy.code, title: copy.title, member: memberName(member) };
 })));
@@ -435,14 +440,14 @@ app.get('/api/transactions', LIB, h(async (req) => {
   const { size, p: pg, limit } = page(q);
   const [rows, total] = await Promise.all([
     all(`SELECT t.*, m.id_number, m.first_name || ' ' || m.last_name AS member, b.title, c.code, u.username${from} ORDER BY t.id DESC${limit}`, ...p),
-    get(`SELECT count(*) AS c${from}`, ...p),
+    one(`SELECT count(*) AS c${from}`, ...p),
   ]);
   return { rows, total: total.c, page: pg, size };
 }));
 
 // reports
 app.get('/api/reports/books', LIB, h(async (req) => {
-  const by = { tag: 't.tag', year: 'b.year', publisher: 'b.publisher', category: 'b.category' }[req.query.by] || 'b.category';
+  const by = ({ tag: 't.tag', year: 'b.year', publisher: 'b.publisher', category: 'b.category' } as Record<string, string>)[String(req.query.by)] || 'b.category';
   const join = by === 't.tag' ? ' JOIN book_tags t ON t.book_id=b.id' : '';
   const [groups, totals] = await Promise.all([
     all(`SELECT ${by} AS name, count(DISTINCT b.id) AS titles, count(c.id) AS copies,
@@ -454,7 +459,7 @@ app.get('/api/reports/books', LIB, h(async (req) => {
   return { groups, totals };
 }));
 app.get('/api/reports/transactions', LIB, h((req) => {
-  const fmt = { day: 'YYYY-MM-DD', week: 'IYYY-"W"IW', month: 'YYYY-MM', year: 'YYYY' }[req.query.period] || 'YYYY-MM-DD';
+  const fmt = ({ day: 'YYYY-MM-DD', week: 'IYYY-"W"IW', month: 'YYYY-MM', year: 'YYYY' } as Record<string, string>)[String(req.query.period)] || 'YYYY-MM-DD';
   const w = ['true'], p = [];
   if (req.query.from) { w.push('date::date >= ?::date'); p.push(req.query.from); }
   if (req.query.to) { w.push('date::date <= ?::date'); p.push(req.query.to); }
@@ -485,19 +490,19 @@ app.post('/api/users', LIB, h(async (req) => {
 }));
 app.put('/api/users/:id/password', need('librarian', 'member'), h(async (req) => {
   const id = intId(req.params.id);
-  if (req.user.role !== 'librarian' && req.user.id !== id) throw fail(403, 'You can only change your own password');
+  if (req.user!.role !== 'librarian' && req.user!.id !== id) throw fail(403, 'You can only change your own password');
   if (!req.body.password || String(req.body.password).length < 6) throw fail(400, 'Password must be 6+ characters');
   if (!(await run('UPDATE users SET pass=? WHERE id=?', hash(String(req.body.password)), id)).rowCount) throw fail(404, 'User not found');
   await run('DELETE FROM sessions WHERE user_id=? AND token<>?', id, req.token); // sign out other devices
 }));
 app.delete('/api/users/:id', LIB, h(async (req) => {
   const id = intId(req.params.id);
-  if (req.user.id === id) throw fail(400, 'You cannot delete your own account');
+  if (req.user!.id === id) throw fail(400, 'You cannot delete your own account');
   if (!(await run('DELETE FROM users WHERE id=?', id)).rowCount) throw fail(404, 'User not found');
 }));
 
 app.use('/api', (_req, _res, next) => next(fail(404, 'Not found')));
-app.use((err, _req, res, _next) => {
+app.use((err: HttpError, _req: Request, res: Response, _next: NextFunction) => {
   // Map Postgres errors users can cause (bad dates/numbers, duplicates) to readable 4xx messages.
   let status = err.status, msg = err.message;
   if (!status && err.type === 'entity.too.large') [status, msg] = [413, 'Upload is too large — split the file or use a smaller cover image'];
@@ -508,7 +513,3 @@ app.use((err, _req, res, _next) => {
   res.status(status || 500).json({ error: status ? msg : 'Something went wrong on the server. Please try again.' });
 });
 
-if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
-  const port = process.env.PORT || 3000;
-  app.listen(port, () => console.log(`ACLC Library running at http://localhost:${port}`));
-}
