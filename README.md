@@ -11,7 +11,7 @@ Pick one way to run it:
 | [Local Node](#option-c-local-node) | Any Postgres | Development |
 
 The first start (Docker) or `npm run setup` creates the librarian account **`admin`** with a **random password that is printed once**. Log in and change it under **My Account**. To choose it yourself, set `ADMIN_PASSWORD` before the first setup.
-The in-app **Help & Guide** (`/guide`, no login needed) explains every feature.
+**[User Guide](docs/GUIDE.md)** explains every feature. The same guide is in the app at **Help & Guide** (`/guide`, no login needed).
 
 ---
 
