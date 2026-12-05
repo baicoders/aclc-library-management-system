@@ -29,10 +29,13 @@ function Form({ id, b, f }: { id?: string; b: Row; f: Row }) {
   const back = id ? `/books/${id}` : '/books';
   const field = (name: string) => form.current!.elements.namedItem(name) as HTMLInputElement;
 
-  const lastLookup = useRef('');
+  const lastLookup = useRef(''), inflight = useRef('');
   const lookup = async () => {
+    const isbn = field('isbn').value.replace(/[^0-9Xx]/g, '');
+    // Typing then clicking "Fetch details" fires both 'change' (blur) and click: run once.
+    if (isbn && inflight.current === isbn) return;
+    inflight.current = isbn;
     try {
-      const isbn = field('isbn').value.replace(/[^0-9Xx]/g, '');
       if (!isbn) throw new Error('Enter or scan an ISBN first.');
       if (![10, 13].includes(isbn.length)) throw new Error(`An ISBN has 10 or 13 digits — this one has ${isbn.length}.`);
       lastLookup.current = isbn;
@@ -52,7 +55,7 @@ function Form({ id, b, f }: { id?: string; b: Row; f: Row }) {
         if (info.tags) setTags((t) => [...new Set([...t, ...info.tags])]);
         toast(`Details filled in from ${sources.join(' and ')} — please review them before saving.`);
       } finally { setBusy(lookupBtn.current, false); }
-    } catch (err) { handleError(err); }
+    } catch (err) { handleError(err); } finally { inflight.current = ''; }
   };
   // Native 'change' (commit on blur / scanner fill), not React's per-keystroke onChange.
   const lookupRef = useRef(lookup);

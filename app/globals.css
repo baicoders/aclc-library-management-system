@@ -74,6 +74,9 @@ textarea { min-height: 7rem; resize: vertical; }
 input:focus, select:focus, textarea:focus { border-color: var(--brand); box-shadow: 0 0 0 3px rgba(11, 61, 145, .15); outline: none; }
 input:user-invalid, textarea:user-invalid { border-color: var(--bad); }
 .req { color: var(--bad); }
+/* keep the required star next to the label text (label is a flex column) */
+label:has(> .req) { display: block; }
+label:has(> .req) > :not(.req) { display: block; margin-top: .3rem; }
 
 .btn { display: inline-flex; align-items: center; justify-content: center; gap: .45rem; font: inherit; font-weight: 600; font-size: .9rem; padding: .5rem .95rem; min-height: 40px;
   border-radius: 8px; border: 1px solid var(--line-2); background: #fff; color: var(--text); cursor: pointer; white-space: nowrap; text-decoration: none !important; transition: background .15s, border-color .15s; }
@@ -113,6 +116,7 @@ td.empty { text-align: center; color: var(--muted); padding: 2.5rem 1rem; }
 td .sub { color: var(--muted); font-size: .82rem; }
 .tools { display: flex; justify-content: space-between; align-items: center; gap: .5rem; margin: .5rem 0; flex-wrap: wrap; }
 .num { font-variant-numeric: tabular-nums; }
+td.num, td .num { white-space: nowrap; } /* IDs, dates and counts read badly when wrapped */
 .bar { height: 6px; background: #eef1f7; border-radius: 99px; min-width: 80px; overflow: hidden; }
 .bar span { display: block; height: 100%; background: var(--brand); border-radius: 99px; }
 

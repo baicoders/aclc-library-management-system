@@ -103,7 +103,7 @@ export const TX_COLS: Col[] = [
   { h: 'Description', v: (t) => t.description },
   { h: 'Member', v: (t) => t.member, render: (t) => (t.member_id && t.member ? <Link href={`/members/${t.member_id}`}>{t.member}</Link> : null) },
   { h: 'Book', v: (t) => t.title, render: (t) => (t.book_id && t.title ? <Link href={`/books/${t.book_id}`}>{t.title}</Link> : null) },
-  { h: 'Copy ID', v: (t) => t.code },
+  { h: 'Copy ID', v: (t) => t.code, cls: 'num' },
   { h: 'By', v: (t) => t.username },
 ];
 
